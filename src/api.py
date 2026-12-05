@@ -4,10 +4,12 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from typing import Protocol
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from src.config import MODEL_VERSION
+from src.metrics import IN_PROGRESS, PREDICT_ERRORS, PREDICT_LATENCY, PREDICTIONS
 from src.schemas import HealthResponse, Prediction, PredictRequest, PredictResponse
 
 
@@ -34,12 +36,22 @@ def create_app(predictor: Predictor | None = None) -> FastAPI:
     async def health() -> HealthResponse:
         return HealthResponse(status="healthy")
 
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics() -> Response:
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
     @app.post("/predict", response_model=PredictResponse)
     async def predict(body: PredictRequest, request: Request) -> PredictResponse:
         # Model inference blocks. Running it directly inside `async def` would freeze the
         # server for every other client, so it goes to a worker thread.
-        results = await run_in_threadpool(request.app.state.predictor.predict, [body.text])
+        try:
+            with IN_PROGRESS.track_inprogress(), PREDICT_LATENCY.time():
+                results = await run_in_threadpool(request.app.state.predictor.predict, [body.text])
+        except Exception:
+            PREDICT_ERRORS.inc()
+            raise
         result = results[0]
+        PREDICTIONS.labels(label=result.label).inc()
         return PredictResponse(
             label=result.label,
             confidence=result.confidence,
